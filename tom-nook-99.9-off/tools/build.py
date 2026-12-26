@@ -1,10 +1,11 @@
 """Tom Nook 99.9% off for ACNH 3.0.3: discounts house loans, getaway package, storage expansions,
-bridges, inclines, and all Resident Services moving/remodel/redesign/demolition fees, and
-updates Tom Nook's spoken English (US & UK) dialogue to match.
+bridges, inclines, Resident Services moving/remodel/redesign/demolition fees, and everything
+sold by Timmy & Tommy (Resident Services tent and Nook's Cranny Lv1 & Lv2), and updates
+Tom Nook's spoken English (US & UK) dialogue to match.
 
     py tom-nook-99.9-off/tools/build.py --romfs <romfs folder> [--out out]
                                         [--mods <mod romfs> ...]
-                                        [--discount 99.9] [--no-dialogue]
+                                        [--discount 99.9] [--include-fruit] [--no-dialogue]
 
 Inputs are your own ACNH 3.0.3 romfs dump (plus optional --mods romfs folders in load order,
 first one wins, if another mod already edits ItemParam.bcsv or TalkSNpc_*.sarc.zs). Nothing of
@@ -22,17 +23,82 @@ Writes <out>/romfs/, <out>/tom-nook-<D>-off.zip (Atmosphere/Peanuts layout), and
 """
 import argparse
 import os
-import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 TITLE = '01006F8002326000'
 ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+
+# ItemParam.bcsv column CRC32 hashes
 H_PRICE = 0x718B024D
+H_ITEM_FROM = 0xDB1A2F07
+H_ITEM_KIND = 0x5270EB75
+H_UNIQUE_ID = 0x54706054
+H_LABEL = 0x3FEBC642
+
+# Every ItemFrom category sold by Timmy & Tommy (Resident Services tent + Nook's Cranny Lv1 & Lv2).
+# Intentionally excludes ShopDIY (wood/iron/gold/stone crafting materials, never sold in shop),
+# ShopHotel* (3.0.0 Resort Hotel shop), and Fruit* (unless --include-fruit is set, to preserve
+# fruit sell prices of 100 native / 500 non-native Bells).
+TIMMY_GROUPS: dict[str, tuple[str, ...]] = {
+    'Floor & display furniture': (
+        'ShopDefault', 'ShopMiscGoods', 'ShopLargeGoods', 'ShopHighClass',
+        'ShopLv1', 'ShopLv1_Dec', 'ShopLv2', 'ShopSeasonSale',
+        'ShopOneRoom', 'ShopOneRoomDefault', 'ShopOneRoomMiscGoods',
+        'ShopOneRoomMiscGoodsDefault', 'ShopOneRoomNonSouvenir',
+    ),
+    'Seasonal & event furniture': (
+        'Christmas_ShopLv2', 'Easter_Shop', 'Carnival', 'Harvest', 'DIYPumpkin',
+    ),
+    'Tools, DIYs & cabinet goods': (
+        'MarketAlways',
+        'Shop_EnableAxe', 'Shop_EnableShovel',
+        'Shop_EnableRecipeWatering', 'Shop_EnableRecipeScoop', 'Shop_EnableRecipeLadder',
+        'Shop_EnableRecipeFIXLadder', 'Shop_EnableRecipePitfallSeed', 'Shop_EnableMegaphone',
+        'ShopRecipeBook2', 'ShopRemakeKit', 'ShopCookingRecipeBook1',
+        'Harvest_RecipeBook', 'Harvest_CookingRecipeBook', 'ShopReaction',
+        'ShopCracker', 'ShopTimer', 'ShopSubTool', 'ShopSubTool2',
+        'ShopVarietyFishingRod', 'ShopVarietyNet', 'ShopVarietyShovel',
+        'ShopVarietyWatering', 'ShopVarietySlingShot', 'ShopVarietyManieSuit',
+        'ShopUmbrellaLv1', 'ShopUmbrellaLv2', 'ShopWrappingPaper',
+        'FoxStand', 'FoxStandNonExpendable', 'FoxStandBalloon',
+    ),
+    'Flower seeds': (
+        'ShopSeed_Anemone', 'ShopSeed_Chrysanthemum', 'ShopSeed_Cosmos', 'ShopSeed_Hyacinth',
+        'ShopSeed_Lily', 'ShopSeed_Pansy', 'ShopSeed_Rose', 'ShopSeed_Tulip',
+    ),
+    'Wallpapers & flooring': (
+        'MarketingRouteA', 'MarketingRouteB', 'MarketingRouteC', 'MarketingRouteD',
+    ),
+}
+
+FRUIT_FROMS: tuple[str, ...] = (
+    'FruitApple', 'FruitOrange', 'FruitPear', 'FruitPeach', 'FruitCherry',
+)
+
+# Individual cabinet items whose ItemFrom is shared with non-shop items:
+# 13197 = Candy (ItemFrom=None, sold in October), 13227 = SeedSquash / Pumpkin start (ItemFrom=Gardening, sold in October)
+EXTRA_TIMMY_UIDS: dict[int, str] = {
+    13197: 'Candy',
+    13227: 'SeedSquash',
+}
+
+
+def crc32_utf8(text: str) -> int:
+    return zlib.crc32(text.encode('utf-8')) & 0xFFFFFFFF
+
+
+def read_cstr(buf: bytes, off: int, max_len: int) -> str:
+    chunk = buf[off:off + max_len]
+    nul = chunk.find(0)
+    if nul >= 0:
+        chunk = chunk[:nul]
+    return chunk.decode('utf-8', errors='replace')
 
 
 def scale_amount(value: int, factor: float) -> int:
@@ -144,7 +210,7 @@ def patch_bfevfl(src: str, rel_path: str, rules: list[tuple[str, str, set[int]]]
     return out
 
 
-def patch_bridges_and_inclines(src: str, factor: float) -> bytes:
+def patch_item_param(src: str, factor: float, include_fruit: bool = False) -> bytes:
     rel_path = 'Bcsv/ItemParam.bcsv'
     with open(src, 'rb') as f:
         orig = f.read()
@@ -154,25 +220,70 @@ def patch_bridges_and_inclines(src: str, factor: float) -> bytes:
     hdr = 0x1C if orig[0x0C:0x10] == b'VSCB' else 0x0C
     base = hdr + col_count * 8
 
-    price_off = -1
+    col_off: dict[int, int] = {}
     for c in range(col_count):
         h, o = struct.unpack_from('<II', orig, hdr + c * 8)
-        if h == H_PRICE:
-            price_off = o
-            break
-    if price_off < 0:
-        sys.exit('ItemParam.bcsv: Price column (0x718b024d) not found')
+        col_off[h] = o
 
-    allowed = set()
+    required = {
+        H_PRICE: 'Price',
+        H_ITEM_FROM: 'ItemFrom',
+        H_ITEM_KIND: 'ItemKind',
+        H_UNIQUE_ID: 'UniqueID',
+        H_LABEL: 'Label',
+    }
+    for h, name in required.items():
+        if h not in col_off:
+            sys.exit(f'ItemParam.bcsv: required column {name} ({h:#010x}) not found')
+
+    price_off = col_off[H_PRICE]
+    from_off = col_off[H_ITEM_FROM]
+    kind_off = col_off[H_ITEM_KIND]
+    uid_off = col_off[H_UNIQUE_ID]
+    label_off = col_off[H_LABEL]
+
+    groups = dict(TIMMY_GROUPS)
+    if include_fruit:
+        groups['Native fruit'] = FRUIT_FROMS
+
+    timmy_from_to_label: dict[int, str] = {}
+    timmy_from_to_group: dict[int, str] = {}
+    from_hits: dict[str, int] = {}
+    group_hits: dict[str, int] = {}
+    for grp, labels in groups.items():
+        group_hits[grp] = 0
+        for lbl in labels:
+            h = crc32_utf8(lbl)
+            timmy_from_to_label[h] = lbl
+            timmy_from_to_group[h] = grp
+            from_hits[lbl] = 0
+
+    h_bridge = crc32_utf8('Bridge')
+    h_slope = crc32_utf8('Slope')
+    h_fence = crc32_utf8('Fence')
+
+    allowed: set[int] = set()
     bridge_count = 0
     slope_count = 0
+    timmy_count = 0
+    extra_uid_hits: set[int] = set()
 
     for r in range(rows):
         ro = base + r * row_size
-        row_bytes = orig[ro:ro + row_size]
-        is_bridge = b'Kind_BridgeItem\x00' in row_bytes
-        is_slope = b'Kind_SlopeItem\x00' in row_bytes
-        if not (is_bridge or is_slope):
+        from_hash = struct.unpack_from('<I', orig, ro + from_off)[0]
+        kind_hash = struct.unpack_from('<I', orig, ro + kind_off)[0]
+        uid = struct.unpack_from('<H', orig, ro + uid_off)[0]
+
+        is_bridge = from_hash == h_bridge
+        is_slope = from_hash == h_slope
+        is_timmy_from = from_hash in timmy_from_to_label
+        is_timmy_uid = uid in EXTRA_TIMMY_UIDS
+
+        # Spooky Fence is in DIYPumpkin but fences are crafted-only, never sold on Nook's Cranny floor
+        if is_timmy_from and timmy_from_to_label[from_hash] == 'DIYPumpkin' and kind_hash == h_fence:
+            is_timmy_from = False
+
+        if not (is_bridge or is_slope or is_timmy_from or is_timmy_uid):
             continue
 
         val_off = ro + price_off
@@ -184,19 +295,44 @@ def patch_bridges_and_inclines(src: str, factor: float) -> bytes:
         struct.pack_into('<i', buf, val_off, new_val)
         allowed.update(range(val_off, val_off + 4))
 
-        if is_bridge:
-            bridge_count += 1
+        if is_bridge or is_slope:
+            if is_bridge:
+                bridge_count += 1
+            else:
+                slope_count += 1
+            label = read_cstr(orig, ro + label_off, 50)
+            print(f'  ItemParam.bcsv [{r}] {label}: {cur_val} -> {new_val}')
         else:
-            slope_count += 1
-        m = re.search(rb'(Bridge|Slope)[A-Za-z0-9_]+', row_bytes)
-        label = m.group(0).decode('ascii') if m else f'row_{r}'
-        print(f'  ItemParam.bcsv [{r}] {label}: {cur_val} -> {new_val}')
+            timmy_count += 1
+            if is_timmy_from:
+                from_lbl = timmy_from_to_label[from_hash]
+                grp_name = timmy_from_to_group[from_hash]
+                from_hits[from_lbl] += 1
+                group_hits[grp_name] += 1
+            else:
+                extra_uid_hits.add(uid)
+                group_hits['Tools, DIYs & cabinet goods'] += 1
 
     if bridge_count != 8 or slope_count != 8:
         sys.exit(f'ItemParam.bcsv: expected 8 bridges and 8 inclines, patched {bridge_count} and {slope_count}')
+    for lbl, cnt in from_hits.items():
+        if cnt == 0:
+            sys.exit(f'ItemParam.bcsv: expected at least 1 item for ItemFrom {lbl!r}, found 0 (wrong ACNH version?)')
+    for u, name in EXTRA_TIMMY_UIDS.items():
+        if u not in extra_uid_hits:
+            sys.exit(f'ItemParam.bcsv: expected item UniqueID {u} ({name}) not found')
+
+    expected_timmy = 1265 if include_fruit else 1260
+    if timmy_count != expected_timmy:
+        sys.exit(f'ItemParam.bcsv: expected {expected_timmy} Timmy & Tommy items, patched {timmy_count} '
+                 '(wrong ACNH version?)')
+
+    for grp, cnt in group_hits.items():
+        print(f'  ItemParam.bcsv [Timmy & Tommy] {grp}: {cnt} items')
 
     out = verify_in_place(rel_path, orig, buf, allowed)
-    print(f'OK  {rel_path}: {bridge_count} bridges + {slope_count} inclines patched, size {len(out)} bytes (unchanged)')
+    print(f'OK  {rel_path}: {bridge_count} bridges + {slope_count} inclines + {timmy_count} '
+          f'Timmy & Tommy items patched, size {len(out)} bytes (unchanged)')
     return out
 
 
@@ -476,6 +612,8 @@ def main():
                    help='optional romfs folders of other mods in load order (first match wins)')
     p.add_argument('--discount', type=float, default=99.9,
                    help='percentage discount (0.1 to 99.99, default: 99.9)')
+    p.add_argument('--include-fruit', action='store_true',
+                   help="also discount the 5 island fruits in Nook's Cranny cabinet (lowers fruit sell prices too)")
     p.add_argument('--no-dialogue', action='store_true',
                    help='skip patching Message/TalkSNpc_USen/EUen.sarc.zs')
     a = p.parse_args()
@@ -550,7 +688,7 @@ def main():
         files[rel_path] = patch_bfevfl(src, rel_path, rules, expected, factor)
 
     item_src = resolve_input(a.romfs, a.mods, 'Bcsv/ItemParam.bcsv')
-    files['Bcsv/ItemParam.bcsv'] = patch_bridges_and_inclines(item_src, factor)
+    files['Bcsv/ItemParam.bcsv'] = patch_item_param(item_src, factor, include_fruit=a.include_fruit)
 
     if not a.no_dialogue:
         files.update(patch_talk_snpc_english(a.romfs, a.mods, factor))
