@@ -6,6 +6,14 @@ flared suction-cup base and subtle cartoon flop) directly onto the top of Tom No
 All of Tom Nook's original geometry, animations, expressions, and native tail physics stay completely intact —
 the custom prop is procedurally sculpted in Blender and appended straight onto his `Body__mBody` BFRES mesh.
 
+### Before
+
+<img src="../docs/img/tom-nook-willy-head-before.png" alt="Original vanilla Tom Nook from front, 3/4, and side" width="680">
+
+### After
+
+<img src="../docs/img/tom-nook-willy-head-after.png" alt="Tom Nook Willy Head mod from front, 3/4, and side" width="680">
+
 > [!NOTE]
 > **How this was made:** Built with AI assistance (Antigravity) using headless Blender 5.3 and Switch Toolbox
 > libraries against the local ACNH 3.0.3 RomFS dump. Assume any part of the scripts and docs may be AI-written.
